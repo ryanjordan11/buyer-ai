@@ -1,0 +1,9 @@
+{
+  "name": "SocialBuyer AI - Facebook Buyer Finder",
+  "description": "A powerful real-time screen-sharing tool that uses Gemini's multimodal vision to identify potential buyers in Facebook comments and draft smart replies.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "display-capture"
+  ]
+}
