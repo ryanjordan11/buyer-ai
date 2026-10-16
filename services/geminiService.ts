@@ -1,96 +1,84 @@
-import { GoogleGenAI, LiveServerMessage, Modality } from "@google/genai";
 import { Buyer } from '../types';
 
-const getAi = () => {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    console.error("GEMINI_API_KEY is missing");
-    throw new Error("API Key is missing. Please check your configuration.");
-  }
-  return new GoogleGenAI({ apiKey });
-};
+export interface ScreenAnalysisResult {
+  buyers: Buyer[];
+  error?: string;
+  isQuotaExceeded?: boolean;
+  retryAfterSeconds?: number;
+}
 
-export const analyzeFacebookScreen = async (base64Image: string): Promise<{ buyers: Buyer[] }> => {
+/**
+ * Analyzes a screenshot of a Facebook Live stream, Post comments, or chat
+ * by sending the frame to the full-stack server API backed by Gemini 3.8 Flash.
+ */
+export const analyzeFacebookScreen = async (base64Image: string): Promise<ScreenAnalysisResult> => {
   try {
-    const ai = getAi();
-    const model = "gemini-2.5-flash";
-    const prompt = `
-      Analyze this screenshot of a Facebook Live or Post comments section.
-      Identify potential buyers who are expressing intent to purchase or asking about price/availability.
-      Ignore casual viewers or random comments.
-      
-      CRITICAL INSTRUCTION FOR NAMES:
-      You MUST extract the EXACT username as it appears in the Facebook UI (usually in bold text right above or next to the comment). 
-      DO NOT guess, hallucinate, or make up names. DO NOT extract names from the body of the comment itself.
-      If you cannot clearly read the username for a comment, do not include that comment.
-      
-      For each potential buyer, extract:
-      - Name (The exact Facebook username of the commenter)
-      - The exact comment text
-      - Intent level (HOT: "sold", "mine", "buy", "take it"; WARM: "price?", "how much", "details"; COLD: generic questions)
-      - A suggested short, friendly reply to close the sale or provide info.
-
-      Return JSON:
-      {
-        "buyers": [
-          {
-            "id": "unique_id_based_on_name_and_time",
-            "name": "Exact Facebook Username",
-            "comment": "Comment text",
-            "intent": "hot" | "warm" | "cold",
-            "suggestedReply": "Reply text",
-            "timestamp": "Current time"
-          }
-        ]
-      }
-    `;
-
-    const response = await ai.models.generateContent({
-      model: model,
-      contents: {
-        parts: [
-          { inlineData: { mimeType: "image/jpeg", data: base64Image } },
-          { text: prompt }
-        ]
+    const response = await fetch('/api/analyze-screen', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
       },
-      config: {
-        responseMimeType: "application/json"
-      }
+      body: JSON.stringify({ imageBase64: base64Image }),
     });
 
-    const text = response.text;
-    if (!text) return { buyers: [] };
-    
-    const data = JSON.parse(text);
-    return {
-      buyers: data.buyers.map((b: any) => ({
-        ...b,
-        id: Math.random().toString(36).substr(2, 9),
-        timestamp: new Date().toLocaleTimeString()
-      }))
-    };
-  } catch (e) {
-    console.error("Failed to parse Gemini response", e);
-    return { buyers: [] };
-  }
-};
+    const contentType = response.headers.get('content-type') || '';
+    let data: any = null;
 
-export const connectLiveAssistant = (callbacks: {
-  onopen: () => void,
-  onmessage: (msg: LiveServerMessage) => void,
-  onclose: () => void,
-  onerror: (err: any) => void
-}) => {
-  const ai = getAi();
-  return ai.live.connect({
-    model: "gemini-2.5-flash-native-audio-preview-09-2025",
-    callbacks,
-    config: {
-      responseModalities: [Modality.AUDIO],
-      speechConfig: {
-        voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } },
-      },
-      systemInstruction: "You are a helpful sales assistant for a Facebook Live seller. Listen to the seller and the environment. When the seller asks for help or when you spot a buyer in the visual feed (which will be sent separately), provide short, punchy advice.",
-    },
-  });
+    if (contentType.includes('application/json')) {
+      try {
+        data = await response.json();
+      } catch (jsonErr) {
+        console.warn("JSON parse warning on API response:", jsonErr);
+      }
+    } else {
+      // Non-JSON response (e.g. HTML error page or proxy error)
+      const rawText = await response.text();
+      console.warn("Non-JSON response from /api/analyze-screen:", rawText.slice(0, 150));
+      return {
+        buyers: [],
+        error: `Server returned unexpected format (${response.status}). Please try again.`,
+      };
+    }
+
+    if (!response.ok) {
+      const isQuota = response.status === 429 || Boolean(data?.isQuotaExceeded);
+      const retryAfterSeconds = data?.retryAfterSeconds || (isQuota ? 15 : undefined);
+      const errorMessage = data?.error || (isQuota ? `API Quota limit reached. Pausing for ${retryAfterSeconds}s.` : `Server error: ${response.status}`);
+
+      return {
+        buyers: [],
+        error: errorMessage,
+        isQuotaExceeded: isQuota,
+        retryAfterSeconds: retryAfterSeconds,
+      };
+    }
+
+    const rawBuyers = Array.isArray(data?.buyers) ? data.buyers : [];
+
+    const parsedBuyers: Buyer[] = rawBuyers.map((b: any, index: number) => {
+      const sanitizedIntent = ['hot', 'warm', 'cold'].includes(b.intent?.toLowerCase()) 
+        ? b.intent.toLowerCase() 
+        : 'warm';
+
+      return {
+        id: b.id || `buyer_${Date.now()}_${index}_${Math.random().toString(36).substring(2, 7)}`,
+        name: (b.name || 'Facebook User').trim(),
+        comment: (b.comment || '').trim(),
+        intent: sanitizedIntent as 'hot' | 'warm' | 'cold',
+        suggestedReply: (b.suggestedReply || 'Thanks for your interest! Sending you a message right now with all the details.').trim(),
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      };
+    });
+
+    return { 
+      buyers: parsedBuyers,
+      isQuotaExceeded: false,
+    };
+  } catch (error: any) {
+    console.error("Network or parsing error analyzing screen:", error);
+    return { 
+      buyers: [], 
+      error: error?.message || "Failed to communicate with screen analysis service.",
+    };
+  }
 };
