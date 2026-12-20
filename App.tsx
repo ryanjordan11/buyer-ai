@@ -35,7 +35,7 @@ const App: React.FC = () => {
   const [isScanning, setIsScanning] = useState(false);
   const isScanningRef = useRef(false);
   const [autoScanEnabled, setAutoScanEnabled] = useState(true);
-  const [scanIntervalSeconds, setScanIntervalSeconds] = useState<number>(12); // Quota safe default (5 req/min)
+  const [scanIntervalSeconds, setScanIntervalSeconds] = useState<number>(15); // Quota safe default (4 req/min)
   const [streamError, setStreamError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
   const [quotaCooldownSeconds, setQuotaCooldownSeconds] = useState<number>(0);
@@ -150,6 +150,8 @@ const App: React.FC = () => {
     }
   };
 
+  const lastScanTimestampRef = useRef<number>(0);
+
   // Perform single frame capture and analysis
   const executeScan = useCallback(async (forced: boolean = false) => {
     if (!videoRef.current || !canvasRef.current || !stream || isScanningRef.current) return;
@@ -189,8 +191,8 @@ const App: React.FC = () => {
 
         if (lastSamplePixelsRef.current.length === samplePoints.length) {
           const diffCount = samplePoints.filter((val, i) => Math.abs(val - lastSamplePixelsRef.current[i]) > 20).length;
-          // If less than 2 sample points changed, the screen is essentially static
-          if (diffCount < 2 && lastScanTime) {
+          // If less than 2 sample points changed and we scanned recently, skip static frame
+          if (diffCount < 2 && lastScanTimestampRef.current > 0) {
             return; // Skip identical static screen to conserve free-tier quota
           }
         }
@@ -204,16 +206,17 @@ const App: React.FC = () => {
       setIsScanning(true);
       setApiError(null);
 
-      const { buyers: newBuyers, error, isQuotaExceeded, retryAfterSeconds } = await analyzeFacebookScreen(base64Image);
+      const { buyers: newBuyers, error, isQuotaExceeded, retryAfterSeconds } = await analyzeFacebookScreen(base64Image, forced);
 
       if (isQuotaExceeded) {
-        const waitTime = retryAfterSeconds || 15;
+        const waitTime = retryAfterSeconds || 20;
         setQuotaCooldownSeconds(waitTime);
         setApiError(`Gemini free tier quota limit reached. Auto-cooling for ${waitTime}s before resuming.`);
       } else if (error) {
         setApiError(error);
       }
 
+      lastScanTimestampRef.current = Date.now();
       setTotalScansCount(c => c + 1);
       setLastBatchCount(newBuyers.length);
       setLastScanTime(new Date().toLocaleTimeString());
@@ -248,25 +251,44 @@ const App: React.FC = () => {
         });
       }
     } catch (e: any) {
-      console.error("Frame capture error:", e);
+      console.warn("Frame capture handled:", e);
       setApiError(e?.message || "Failed to process video frame");
     } finally {
       isScanningRef.current = false;
       setIsScanning(false);
     }
-  }, [stream, lastScanTime]);
+  }, [stream]);
 
-  // Auto-scan timer effect with quota guard
+  const executeScanRef = useRef(executeScan);
+  useEffect(() => {
+    executeScanRef.current = executeScan;
+  }, [executeScan]);
+
+  // Stable sequential auto-scan scheduler: wait for previous scan to finish + interval
   useEffect(() => {
     if (!stream || !autoScanEnabled) return;
-    const intervalMs = Math.max(3000, scanIntervalSeconds * 1000);
-    const interval = setInterval(() => {
-      if (quotaCooldownRef.current === 0) {
-        executeScan(false);
-      }
-    }, intervalMs);
-    return () => clearInterval(interval);
-  }, [stream, autoScanEnabled, scanIntervalSeconds, executeScan]);
+    let isMounted = true;
+    let timer: any = null;
+
+    const scheduleNext = () => {
+      if (!isMounted) return;
+      const intervalMs = Math.max(12000, scanIntervalSeconds * 1000);
+      timer = setTimeout(async () => {
+        if (!isMounted) return;
+        if (quotaCooldownRef.current === 0) {
+          await executeScanRef.current(false);
+        }
+        scheduleNext();
+      }, intervalMs);
+    };
+
+    scheduleNext();
+
+    return () => {
+      isMounted = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [stream, autoScanEnabled, scanIntervalSeconds]);
 
   const handleCopyAndArchiveReply = useCallback((buyer: Buyer, finalReply: string) => {
     setArchivedInteractions(prev => {
@@ -608,10 +630,10 @@ const App: React.FC = () => {
                         onChange={(e) => setScanIntervalSeconds(Number(e.target.value))}
                         className="bg-[#1f1f24] border border-white/10 text-white text-xs font-bold rounded px-2 py-1 outline-none"
                       >
-                        <option value={12}>Quota-Safe (12s - 5 RPM)</option>
-                        <option value={8}>Balanced (8s)</option>
-                        <option value={5}>Fast (5s)</option>
-                        <option value={20}>Eco (20s)</option>
+                        <option value={15}>Quota-Safe (15s - 4 RPM)</option>
+                        <option value={20}>Eco Mode (20s - 3 RPM)</option>
+                        <option value={30}>Relaxed (30s - 2 RPM)</option>
+                        <option value={12}>Standard (12s - 5 RPM)</option>
                       </select>
                     </div>
                   </div>

@@ -11,14 +11,14 @@ export interface ScreenAnalysisResult {
  * Analyzes a screenshot of a Facebook Live stream, Post comments, or chat
  * by sending the frame to the full-stack server API backed by Gemini 3.8 Flash.
  */
-export const analyzeFacebookScreen = async (base64Image: string): Promise<ScreenAnalysisResult> => {
+export const analyzeFacebookScreen = async (base64Image: string, forced: boolean = false): Promise<ScreenAnalysisResult> => {
   try {
     const response = await fetch('/api/analyze-screen', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ imageBase64: base64Image }),
+      body: JSON.stringify({ imageBase64: base64Image, forced }),
     });
 
     const contentType = response.headers.get('content-type') || '';
@@ -40,9 +40,9 @@ export const analyzeFacebookScreen = async (base64Image: string): Promise<Screen
       };
     }
 
-    if (!response.ok) {
+    if (!response.ok || data?.isQuotaExceeded) {
       const isQuota = response.status === 429 || Boolean(data?.isQuotaExceeded);
-      const retryAfterSeconds = data?.retryAfterSeconds || (isQuota ? 15 : undefined);
+      const retryAfterSeconds = data?.retryAfterSeconds || (isQuota ? 20 : undefined);
       const errorMessage = data?.error || (isQuota ? `API Quota limit reached. Pausing for ${retryAfterSeconds}s.` : `Server error: ${response.status}`);
 
       return {

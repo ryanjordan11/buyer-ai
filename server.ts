@@ -8,7 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // Body parser with 25mb limit for screen frames
 app.use(express.json({ limit: "25mb" }));
@@ -42,12 +42,32 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+// Server-side rate limiter & cache to strictly enforce the Gemini Free Tier limit (5 requests per minute)
+let lastGeminiCallTimestamp = 0;
+let lastKnownBuyers: any[] = [];
+const MIN_GEMINI_INTERVAL_MS = 12000; // 12s ensures strictly under 5 RPM
+
 // Analyze screen endpoint for Facebook buyer identification
 app.post("/api/analyze-screen", async (req, res) => {
   try {
-    const { imageBase64 } = req.body;
+    const { imageBase64, forced } = req.body;
     if (!imageBase64) {
-      res.status(400).json({ error: "No imageBase64 provided" });
+      res.status(400).json({ error: "No imageBase64 provided", buyers: [] });
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = now - lastGeminiCallTimestamp;
+
+    // If client requested too fast without explicit manual override, return cached results cleanly
+    if (!forced && elapsed < MIN_GEMINI_INTERVAL_MS && lastGeminiCallTimestamp > 0) {
+      const waitSeconds = Math.ceil((MIN_GEMINI_INTERVAL_MS - elapsed) / 1000);
+      res.json({
+        buyers: lastKnownBuyers,
+        cached: true,
+        isQuotaExceeded: false,
+        retryAfterSeconds: waitSeconds,
+      });
       return;
     }
 
@@ -73,101 +93,132 @@ CRITICAL RULES FOR ACCURACY:
 Return a valid JSON object matching this schema.
 `;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: "image/jpeg",
-              data: imageBase64,
+    const schemaConfig = {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          buyers: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: {
+                  type: Type.STRING,
+                  description: "The exact Facebook username/commenter name.",
+                },
+                comment: {
+                  type: Type.STRING,
+                  description: "The exact comment message text.",
+                },
+                intent: {
+                  type: Type.STRING,
+                  description: "Intent level: hot, warm, or cold.",
+                },
+                suggestedReply: {
+                  type: Type.STRING,
+                  description: "A fast, actionable, friendly suggested reply for the seller.",
+                },
+              },
+              required: ["name", "comment", "intent", "suggestedReply"],
             },
           },
-          { text: prompt },
-        ],
+        },
+        required: ["buyers"],
       },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            buyers: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: {
-                    type: Type.STRING,
-                    description: "The exact Facebook username/commenter name.",
-                  },
-                  comment: {
-                    type: Type.STRING,
-                    description: "The exact comment message text.",
-                  },
-                  intent: {
-                    type: Type.STRING,
-                    description: "Intent level: hot, warm, or cold.",
-                  },
-                  suggestedReply: {
-                    type: Type.STRING,
-                    description: "A fast, actionable, friendly suggested reply for the seller.",
-                  },
-                },
-                required: ["name", "comment", "intent", "suggestedReply"],
+    };
+
+    const callGemini = async (modelName: string) => {
+      return await ai.models.generateContent({
+        model: modelName,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: "image/jpeg",
+                data: imageBase64,
               },
             },
-          },
-          required: ["buyers"],
+            { text: prompt },
+          ],
         },
-      },
-    });
+        config: schemaConfig,
+      });
+    };
 
-    const text = response.text;
+    let response;
+    try {
+      lastGeminiCallTimestamp = Date.now();
+      response = await callGemini("gemini-3.8-flash");
+    } catch (primaryErr: any) {
+      const primaryErrStr = String(primaryErr?.message || primaryErr || "");
+      const isQuota = primaryErrStr.includes("429") || 
+                      primaryErrStr.includes("quota") || 
+                      primaryErrStr.includes("RESOURCE_EXHAUSTED");
+
+      if (isQuota) {
+        console.warn("Primary model rate limit hit, attempting fallback to gemini-2.5-flash...");
+        try {
+          response = await callGemini("gemini-2.5-flash");
+        } catch (fallbackErr: any) {
+          console.warn("Fallback model also encountered rate limit or error:", fallbackErr?.message || fallbackErr);
+          throw primaryErr; // Propagate for unified quota calculation
+        }
+      } else {
+        throw primaryErr;
+      }
+    }
+
+    const text = response?.text;
     if (!text) {
-      res.json({ buyers: [] });
+      res.json({ buyers: lastKnownBuyers, cached: true });
       return;
     }
 
     try {
       const data = JSON.parse(text);
-      res.json(data);
+      if (Array.isArray(data?.buyers)) {
+        lastKnownBuyers = data.buyers;
+      }
+      res.json({
+        buyers: Array.isArray(data?.buyers) ? data.buyers : [],
+        isQuotaExceeded: false,
+      });
     } catch (parseError) {
-      console.error("JSON parse error:", parseError, text);
-      res.json({ buyers: [] });
+      console.warn("JSON parse warning, returning cached buyers:", parseError);
+      res.json({ buyers: lastKnownBuyers, cached: true });
     }
   } catch (error: any) {
     const errorStr = String(error?.message || error || "");
-    console.error("Error in /api/analyze-screen:", errorStr);
+    const isQuota = errorStr.includes("429") ||
+                    errorStr.includes("quota") ||
+                    errorStr.includes("RESOURCE_EXHAUSTED");
 
-    // Express requires numeric status code (e.g. 429, 500).
-    // Google RPC status may return string 'RESOURCE_EXHAUSTED' which causes RangeError if passed directly.
-    let numericStatus = 500;
-    const rawStatus = error?.status || error?.statusCode;
-    if (typeof rawStatus === "number" && rawStatus >= 100 && rawStatus < 600) {
-      numericStatus = rawStatus;
-    } else if (
-      rawStatus === "RESOURCE_EXHAUSTED" ||
-      errorStr.includes("429") ||
-      errorStr.includes("quota") ||
-      errorStr.includes("RESOURCE_EXHAUSTED")
-    ) {
-      numericStatus = 429;
-    }
-
-    // Try extracting retry delay seconds from Gemini error if present
-    let retryAfterSeconds = 15;
+    let retryAfterSeconds = 20;
     const retryMatch = errorStr.match(/retry in ([0-9.]+)s/i);
     if (retryMatch && retryMatch[1]) {
       retryAfterSeconds = Math.max(5, Math.ceil(parseFloat(retryMatch[1])));
     }
 
-    res.status(numericStatus).json({
-      error: numericStatus === 429 
-        ? `Gemini quota reached. Resuming automatically in ${retryAfterSeconds}s.` 
-        : (error?.message || "Failed to analyze screen frame with Gemini."),
-      isQuotaExceeded: numericStatus === 429,
-      retryAfterSeconds: numericStatus === 429 ? retryAfterSeconds : undefined,
-      buyers: [],
+    if (isQuota) {
+      console.warn(`[Quota Protection] Gemini rate limit reached. Auto-cooling for ${retryAfterSeconds}s.`);
+      // Return 200 with structured quota instructions so client gracefully pauses without error crashes
+      res.status(200).json({
+        buyers: lastKnownBuyers,
+        cached: true,
+        isQuotaExceeded: true,
+        retryAfterSeconds: retryAfterSeconds,
+        error: `Gemini Free Tier quota reached. Cooling down for ${retryAfterSeconds}s before resuming.`,
+      });
+      return;
+    }
+
+    console.warn("Non-quota API error caught:", errorStr);
+    res.status(200).json({
+      buyers: lastKnownBuyers,
+      cached: true,
+      isQuotaExceeded: false,
+      error: error?.message || "Temporarily unable to process frame",
     });
   }
 });
@@ -192,7 +243,7 @@ async function setupApp() {
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get("*", (_req, res) => {
+    app.use((_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
